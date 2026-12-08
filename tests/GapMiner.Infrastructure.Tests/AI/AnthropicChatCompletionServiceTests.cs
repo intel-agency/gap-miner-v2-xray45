@@ -143,6 +143,36 @@ public class AnthropicChatCompletionServiceTests
     }
 
     [Fact]
+    public async Task Completion_request_normalizes_JsonElement_extension_settings()
+    {
+        var handler = new RecordingHttpMessageHandler(() => Json());
+        var service = Service(handler);
+
+        var history = new ChatHistory();
+        history.AddUserMessage("Return the word PONG");
+
+        // SK's JSON settings path (prompt-template config) deserializes
+        // ExtensionData numbers as JsonElement — the adapter must map them,
+        // not silently drop them back to max_tokens=1024 with no temperature.
+        var settings = new PromptExecutionSettings
+        {
+            ExtensionData = new Dictionary<string, object>
+            {
+                ["max_tokens"] = JsonSerializer.SerializeToElement(99),
+                ["temperature"] = JsonSerializer.SerializeToElement(0.2),
+            },
+        };
+
+        await service.GetChatMessageContentsAsync(history, settings, null, CancellationToken.None);
+
+        var recordedBody = handler.RequestBodies[0];
+        Assert.NotNull(recordedBody);
+        var body = JsonDocument.Parse(recordedBody);
+        Assert.Equal(99, body.RootElement.GetProperty("max_tokens").GetInt32());
+        Assert.Equal(0.2, body.RootElement.GetProperty("temperature").GetDouble(), precision: 3);
+    }
+
+    [Fact]
     public async Task Default_endpoint_targets_the_Anthropic_API()
     {
         var handler = new RecordingHttpMessageHandler(() => Json());
@@ -176,10 +206,13 @@ public class AnthropicChatCompletionServiceTests
         Assert.Equal("PONG", text);
         Assert.All(streamed, c => Assert.Equal(AuthorRole.Assistant, c.Role));
 
-        // The trailing message_delta frame fills the usage dictionary shared
-        // with the streamed contents (Story 7.2's metric hook).
+        // The shared usage dictionary holds the complete counts by end of
+        // stream: message_start seeds the input tokens (the only frame that
+        // reports them) and message_delta updates the cumulative output
+        // count (Story 7.2's metric hook).
         var last = streamed[^1];
         Assert.NotNull(last.Metadata);
+        Assert.Equal(17, last.Metadata[AnthropicChatCompletionService.InputTokensMetadataKey]);
         Assert.Equal(4, last.Metadata[AnthropicChatCompletionService.OutputTokensMetadataKey]);
     }
 
@@ -193,6 +226,24 @@ public class AnthropicChatCompletionServiceTests
 
         await Assert.ThrowsAsync<ArgumentException>(
             () => service.GetChatMessageContentsAsync(history, null, null, CancellationToken.None));
+        Assert.Empty(handler.Requests);
+    }
+
+    [Fact]
+    public async Task Empty_turn_content_fails_fast_locally()
+    {
+        var handler = new RecordingHttpMessageHandler(() => Json());
+        var service = Service(handler);
+
+        var history = new ChatHistory();
+        history.AddUserMessage("   ");
+
+        // A garbage-in empty turn must fail locally (Anthropic rejects empty
+        // text blocks with a remote 400) — with zero requests sent.
+        var ex = await Assert.ThrowsAsync<ArgumentException>(
+            () => service.GetChatMessageContentsAsync(history, null, null, CancellationToken.None));
+
+        Assert.Contains("empty", ex.Message, StringComparison.OrdinalIgnoreCase);
         Assert.Empty(handler.Requests);
     }
 

@@ -62,27 +62,44 @@ public class SemanticKernelBootstrapTests
         var chat = provider.GetRequiredService<IChatCompletionService>();
         var adapter = Assert.IsType<AnthropicChatCompletionService>(chat);
         Assert.Equal(SemanticKernelBuilderExtensions.DefaultAnthropicModel, adapter.Attributes["model"]);
+        Assert.Equal(SemanticKernelBuilderExtensions.DefaultAnthropicEndpoint, adapter.Attributes["endpoint"]);
 
         var embeddings = provider.GetRequiredService<ITextEmbeddingGenerationService>();
         Assert.IsType<OpenAITextEmbeddingGenerationService>(embeddings);
     }
 
     [Fact]
-    public void Anthropic_provider_honors_model_and_endpoint_overrides()
+    public void Anthropic_provider_honors_model_and_Anthropic_endpoint_overrides()
     {
         var configuration = BuildConfig(
             ("AI:Provider", "Anthropic"),
             ("AI:Anthropic:ApiKey", "test-anthropic-key"),
             ("AI:Anthropic:Model", "claude-sonnet-4-5-20250929"),
             ("AI:Anthropic:Endpoint", "https://gw.example.com/anthropic"),
-            ("AI:OpenAI:ApiKey", "test-openai-key"),
-            ("AI:OpenAI:Endpoint", "https://gw.example.com/openai"),
-            ("AI:OpenAI:EmbeddingModel", "text-embedding-3-large"));
+            ("AI:OpenAI:ApiKey", "test-openai-key"));
 
         var provider = MinimalServices(configuration).BuildServiceProvider();
 
         var chat = Assert.IsType<AnthropicChatCompletionService>(provider.GetRequiredService<IChatCompletionService>());
         Assert.Equal("claude-sonnet-4-5-20250929", chat.Attributes["model"]);
+        Assert.Equal("https://gw.example.com/anthropic", chat.Attributes["endpoint"]);
+    }
+
+    [Fact]
+    public void Anthropic_provider_with_OpenAI_endpoint_override_registers_embeddings()
+    {
+        // Exercises the custom-OpenAIClient registration branch; the
+        // endpoint itself is not observable through the registered service
+        // type (adapter-level endpoint wiring is asserted in
+        // AnthropicChatCompletionServiceTests via the request URI).
+        var configuration = BuildConfig(
+            ("AI:Provider", "Anthropic"),
+            ("AI:Anthropic:ApiKey", "test-anthropic-key"),
+            ("AI:OpenAI:ApiKey", "test-openai-key"),
+            ("AI:OpenAI:Endpoint", "https://gw.example.com/openai"));
+
+        var provider = MinimalServices(configuration).BuildServiceProvider();
+
         Assert.IsType<OpenAITextEmbeddingGenerationService>(provider.GetRequiredService<ITextEmbeddingGenerationService>());
     }
 
@@ -167,6 +184,43 @@ public class SemanticKernelBootstrapTests
 
         Assert.Contains(missingKey, ex.Message, StringComparison.Ordinal);
         Assert.Contains("appsettings.json", ex.Message, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("AI:Anthropic:Endpoint", "not a uri")]
+    [InlineData("AI:Anthropic:Endpoint", "ftp://gw.example.com/anthropic")]
+    [InlineData("AI:OpenAI:Endpoint", "not-a-uri")]
+    [InlineData("AI:OpenAI:Endpoint", "/v1/messages")]
+    public void Malformed_endpoint_overrides_fail_fast_naming_the_key(string key, string value)
+    {
+        var configuration = BuildConfig(
+            ("AI:Provider", "Anthropic"),
+            ("AI:Anthropic:ApiKey", "test-anthropic-key"),
+            ("AI:OpenAI:ApiKey", "test-openai-key"),
+            (key, value));
+
+        var ex = Assert.Throws<InvalidOperationException>(
+            () => MinimalServices(configuration));
+
+        Assert.Contains(key, ex.Message, StringComparison.Ordinal);
+        Assert.Contains("http(s)", ex.Message, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("not-a-uri")]
+    [InlineData("ftp://gapminer.openai.azure.com/")]
+    public void Malformed_Azure_endpoint_fails_fast_naming_the_key(string endpointValue)
+    {
+        var configuration = BuildConfig(
+            ("AI:Provider", "Azure"),
+            ("AI:Azure:Endpoint", endpointValue),
+            ("AI:Azure:ApiKey", "test-azure-key"));
+
+        var ex = Assert.Throws<InvalidOperationException>(
+            () => MinimalServices(configuration));
+
+        Assert.Contains(SemanticKernelBuilderExtensions.AzureEndpointConfigurationKey, ex.Message, StringComparison.Ordinal);
+        Assert.Contains("http(s)", ex.Message, StringComparison.Ordinal);
     }
 
     [Fact]

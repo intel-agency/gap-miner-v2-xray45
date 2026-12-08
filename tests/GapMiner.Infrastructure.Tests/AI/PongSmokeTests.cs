@@ -18,9 +18,11 @@ namespace GapMiner.Infrastructure.Tests.AI;
 /// <remarks>
 /// The test resolves the provider selected by the <c>AI__Provider</c>
 /// environment variable (R5: keys are sourced exclusively from environment
-/// variables — never appsettings.json). With no AI configuration present
-/// (e.g. CI) it soft-skips with an explanatory line; locally, export the
-/// AI__* variables for the desired branch, e.g.:
+/// variables — never appsettings.json). With <c>AI__Provider</c> entirely
+/// absent (e.g. CI) it soft-skips with an explanatory line; a present but
+/// blank/whitespace value is NOT skipped — the bootstrap then fails fast
+/// exactly like production registration. Locally, export the AI__*
+/// variables for the desired branch, e.g.:
 /// <code>
 /// AI__Provider=Anthropic
 /// AI__Anthropic__ApiKey=&lt;key&gt;
@@ -31,6 +33,19 @@ namespace GapMiner.Infrastructure.Tests.AI;
 /// </remarks>
 public class PongSmokeTests(ITestOutputHelper output)
 {
+    /// <summary>
+    /// Metadata keys the smoke log may print: the adapter's usage token
+    /// count entries (this test's acceptance criterion) and, best effort,
+    /// the OpenAI-family connectors' usage object when exposed under the
+    /// <c>Usage</c> key.
+    /// </summary>
+    private static readonly string[] LoggedMetadataKeys =
+    [
+        AnthropicChatCompletionService.InputTokensMetadataKey,
+        AnthropicChatCompletionService.OutputTokensMetadataKey,
+        "Usage",
+    ];
+
     [Fact]
     public async Task Prompt_returns_PONG_with_usage_token_counts_logged()
     {
@@ -45,7 +60,7 @@ public class PongSmokeTests(ITestOutputHelper output)
         var configuration = new ConfigurationBuilder().AddInMemoryCollection(values).Build();
 
         var provider = configuration[SemanticKernelBuilderExtensions.ProviderConfigurationKey];
-        if (string.IsNullOrWhiteSpace(provider))
+        if (provider is null)
         {
             output.WriteLine("SMOKE SKIPPED: AI:Provider is not configured. Export the AI__* environment variables for the desired branch and re-run.");
             return;
@@ -63,12 +78,17 @@ public class PongSmokeTests(ITestOutputHelper output)
         var result = Assert.Single(results);
 
         // Usage token counts logged first so the counts are visible even if
-        // the content assertion below fails.
+        // the content assertion below fails. Fixed allowlist: only the
+        // usage entries this test promises are printed, so metadata a
+        // future connector might attach can never bleed into the output.
         if (result.Metadata is not null)
         {
-            foreach (var (key, value) in result.Metadata)
+            foreach (var key in LoggedMetadataKeys)
             {
-                output.WriteLine($"SMOKE metadata: {key}={value}");
+                if (result.Metadata.TryGetValue(key, out var value))
+                {
+                    output.WriteLine($"SMOKE metadata: {key}={value}");
+                }
             }
         }
         else

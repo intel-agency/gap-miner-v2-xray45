@@ -1,4 +1,5 @@
 using System.Runtime.CompilerServices;
+using System.Text.Json;
 using Anthropic.SDK;
 using Anthropic.SDK.Messaging;
 using Microsoft.SemanticKernel;
@@ -24,10 +25,12 @@ namespace GapMiner.Infrastructure.AI;
 /// <c>Anthropic.SDK</c>; only the thin SK service contract lives here.
 /// </para>
 /// <para>
-/// Token usage is surfaced on every non-streaming result via the
+/// Token usage is surfaced on every result via the
 /// <see cref="InputTokensMetadataKey"/>/<see cref="OutputTokensMetadataKey"/>
-/// metadata entries — the durable hook Story 7.2 consumes for the
-/// <c>gapminer.llm.tokens.consumed</c> metric.
+/// metadata entries — non-streaming from the response usage, streaming
+/// from the <c>message_start</c> (input tokens) and <c>message_delta</c>
+/// (cumulative output tokens) frames — the durable hook Story 7.2
+/// consumes for the <c>gapminer.llm.tokens.consumed</c> metric.
 /// </para>
 /// </remarks>
 public sealed class AnthropicChatCompletionService : IChatCompletionService
@@ -47,7 +50,7 @@ public sealed class AnthropicChatCompletionService : IChatCompletionService
     private readonly AnthropicClient _client;
     private readonly string _model;
 
-    /// <summary>Initializes the adapter. Attributes expose the model id to callers/diagnostics.</summary>
+    /// <summary>Initializes the adapter. Attributes expose the model id and effective endpoint to callers/diagnostics.</summary>
     /// <param name="apiKey">Anthropic API key (from environment or Aspire secrets — R5).</param>
     /// <param name="model">Anthropic model id, e.g. <c>claude-3-5-sonnet-20241022</c>.</param>
     /// <param name="endpoint">
@@ -72,15 +75,21 @@ public sealed class AnthropicChatCompletionService : IChatCompletionService
         }
 
         _client = new AnthropicClient(new APIAuthentication(apiKey), httpClient ?? new HttpClient());
+
+        // Effective wire base, surfaced on Attributes for diagnostics and
+        // bootstrap-wiring tests; the SDK default applies when no override
+        // is given.
+        var effectiveEndpoint = SemanticKernelBuilderExtensions.DefaultAnthropicEndpoint;
         if (!string.IsNullOrWhiteSpace(endpoint))
         {
             // The SDK builds URLs from this format string ({0} = "v1",
             // {1} = "messages"); it does not read HttpClient.BaseAddress.
-            _client.ApiUrlFormat = endpoint.TrimEnd('/') + "/{0}/{1}";
+            effectiveEndpoint = endpoint.Trim().TrimEnd('/');
+            _client.ApiUrlFormat = effectiveEndpoint + "/{0}/{1}";
         }
 
         _model = model.Trim();
-        Attributes = new Dictionary<string, object?> { ["model"] = _model };
+        Attributes = new Dictionary<string, object?> { ["model"] = _model, ["endpoint"] = effectiveEndpoint };
     }
 
     /// <inheritdoc />
@@ -133,16 +142,32 @@ public sealed class AnthropicChatCompletionService : IChatCompletionService
                 yield return new StreamingChatMessageContent(AuthorRole.Assistant, deltaText) { Metadata = usage };
             }
 
-            // The final message_delta frame carries the run's cumulative
-            // token usage — on the wire (and in the SDK's frame model) it is
-            // a sibling of the delta payload — so attach it to the shared
-            // metadata dictionary and consumers reading the accumulated
-            // stream can find the counts.
-            var frameUsage = frame.Usage ?? frame.Delta?.Usage;
-            if (frameUsage is not null)
+            // Two frames carry usage on the Anthropic wire: message_start's
+            // nested message.usage is the only frame that reports input
+            // tokens (the SDK maps it to StreamStartMessage.Usage; Usage and
+            // Delta are null on that frame), while the final message_delta's
+            // top-level usage carries the cumulative output count only (its
+            // input count is absent on the wire and deserializes to 0 — it
+            // must never clobber the message_start value). Both attach to
+            // the shared metadata dictionary so consumers reading the
+            // accumulated stream find the complete counts.
+            if (frame.StreamStartMessage?.Usage is { } startUsage)
             {
-                usage[InputTokensMetadataKey] = frameUsage.InputTokens;
-                usage[OutputTokensMetadataKey] = frameUsage.OutputTokens;
+                usage[InputTokensMetadataKey] = startUsage.InputTokens;
+                usage[OutputTokensMetadataKey] = startUsage.OutputTokens;
+            }
+            else
+            {
+                var frameUsage = frame.Usage ?? frame.Delta?.Usage;
+                if (frameUsage is not null)
+                {
+                    if (frameUsage.InputTokens > 0)
+                    {
+                        usage[InputTokensMetadataKey] = frameUsage.InputTokens;
+                    }
+
+                    usage[OutputTokensMetadataKey] = frameUsage.OutputTokens;
+                }
             }
         }
     }
@@ -152,9 +177,20 @@ public sealed class AnthropicChatCompletionService : IChatCompletionService
         var messages = new List<Message>();
         var systemMessages = new List<SystemMessage>();
 
-        foreach (var message in chatHistory)
+        for (var index = 0; index < chatHistory.Count; index++)
         {
+            var message = chatHistory[index];
             var text = message.Content?.ToString() ?? string.Empty;
+            if (string.IsNullOrWhiteSpace(text))
+            {
+                // Anthropic's Messages API rejects empty text blocks
+                // (TextBlockParam.text has minLength 1) with a remote 400 —
+                // surface the garbage-in turn locally instead.
+                throw new ArgumentException(
+                    $"Chat history turn {index} ({message.Role}) has null/empty content; Anthropic requires non-empty text per turn.",
+                    nameof(chatHistory));
+            }
+
             if (message.Role == AuthorRole.System)
             {
                 systemMessages.Add(new SystemMessage(text));
@@ -178,12 +214,18 @@ public sealed class AnthropicChatCompletionService : IChatCompletionService
         decimal? temperature = null;
         if (executionSettings?.ExtensionData is { Count: > 0 } extensions)
         {
-            if (extensions.TryGetValue("max_tokens", out var maxObj) && maxObj is int configuredMax)
+            // ExtensionData values arrive either as native CLR numbers
+            // (KernelArguments path) or as System.Text.Json JsonElement
+            // values (SK's JSON settings path — prompt-template config
+            // deserializes numbers as JsonElement); normalize both so a
+            // configured value is never silently dropped back to the
+            // max_tokens default with no temperature.
+            if (extensions.TryGetValue("max_tokens", out var maxObj) && TryGetInt32(maxObj, out var configuredMax))
             {
                 maxTokens = configuredMax;
             }
 
-            if (extensions.TryGetValue("temperature", out var tempObj) && tempObj is double configuredTemp)
+            if (extensions.TryGetValue("temperature", out var tempObj) && TryGetDouble(tempObj, out var configuredTemp))
             {
                 temperature = (decimal)configuredTemp;
             }
@@ -198,5 +240,35 @@ public sealed class AnthropicChatCompletionService : IChatCompletionService
             Temperature = temperature,
             Stream = stream,
         };
+    }
+
+    private static bool TryGetInt32(object? value, out int result)
+    {
+        switch (value)
+        {
+            case int configured:
+                result = configured;
+                return true;
+            case JsonElement { ValueKind: JsonValueKind.Number } element:
+                return element.TryGetInt32(out result);
+            default:
+                result = 0;
+                return false;
+        }
+    }
+
+    private static bool TryGetDouble(object? value, out double result)
+    {
+        switch (value)
+        {
+            case double configured:
+                result = configured;
+                return true;
+            case JsonElement { ValueKind: JsonValueKind.Number } element:
+                return element.TryGetDouble(out result);
+            default:
+                result = 0;
+                return false;
+        }
     }
 }

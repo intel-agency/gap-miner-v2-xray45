@@ -128,7 +128,7 @@ public static class SemanticKernelBuilderExtensions
     /// <returns>The same collection, for chaining.</returns>
     /// <exception cref="InvalidOperationException">
     /// The provider is missing/unknown, or a required key/endpoint for the
-    /// selected provider is missing or blank.
+    /// selected provider is missing, blank, or not an absolute http(s) URI.
     /// </exception>
     public static IServiceCollection AddGapMinerSemanticKernel(
         this IServiceCollection services,
@@ -187,7 +187,7 @@ public static class SemanticKernelBuilderExtensions
 
     private static void RegisterAzureProvider(IServiceCollection services, IConfiguration configuration)
     {
-        var endpoint = Require(configuration, AzureEndpointConfigurationKey);
+        var endpoint = RequireEndpoint(configuration, AzureEndpointConfigurationKey);
         var apiKey = Require(configuration, AzureApiKeyConfigurationKey);
         var chatDeployment = WithDefault(configuration[AzureChatDeploymentConfigurationKey], DefaultAzureChatDeployment);
         var embeddingDeployment = WithDefault(configuration[AzureEmbeddingDeploymentConfigurationKey], DefaultEmbeddingModel);
@@ -201,7 +201,7 @@ public static class SemanticKernelBuilderExtensions
     {
         var apiKey = Require(configuration, AnthropicApiKeyConfigurationKey);
         var model = WithDefault(configuration[AnthropicModelConfigurationKey], DefaultAnthropicModel);
-        var endpoint = configuration[AnthropicEndpointConfigurationKey];
+        var endpoint = OptionalEndpoint(configuration, AnthropicEndpointConfigurationKey);
 
         // Chat: community Anthropic.SDK connector behind the in-repo
         // IChatCompletionService adapter (see the class remarks for why no
@@ -215,8 +215,8 @@ public static class SemanticKernelBuilderExtensions
         // OpenAI-compatible endpoint override covers gateways/proxies.
         var openAiApiKey = Require(configuration, OpenAiApiKeyConfigurationKey);
         var embeddingModel = WithDefault(configuration[OpenAiEmbeddingModelConfigurationKey], DefaultEmbeddingModel);
-        var openAiEndpoint = configuration[OpenAiEndpointConfigurationKey];
-        if (string.IsNullOrWhiteSpace(openAiEndpoint))
+        var openAiEndpoint = OptionalEndpoint(configuration, OpenAiEndpointConfigurationKey);
+        if (openAiEndpoint is null)
         {
             services.AddOpenAITextEmbeddingGeneration(embeddingModel, openAiApiKey);
         }
@@ -240,6 +240,34 @@ public static class SemanticKernelBuilderExtensions
         }
 
         return value.Trim();
+    }
+
+    private static string RequireEndpoint(IConfiguration configuration, string key)
+    {
+        var value = Require(configuration, key);
+        return ValidateEndpoint(value, key);
+    }
+
+    private static string? OptionalEndpoint(IConfiguration configuration, string key)
+    {
+        var value = configuration[key];
+        return string.IsNullOrWhiteSpace(value) ? null : ValidateEndpoint(value.Trim(), key);
+    }
+
+    private static string ValidateEndpoint(string value, string key)
+    {
+        // A malformed endpoint would otherwise surface as a raw
+        // UriFormatException from a connector's eager URI construction —
+        // fail fast here with the configuration key named instead.
+        if (!Uri.TryCreate(value, UriKind.Absolute, out var uri)
+            || (uri.Scheme != Uri.UriSchemeHttp && uri.Scheme != Uri.UriSchemeHttps))
+        {
+            throw new InvalidOperationException(
+                $"Invalid configuration '{key}': the value must be an absolute http(s) endpoint URI "
+                + "(check for typos in the environment variable or Aspire parameter value).");
+        }
+
+        return value;
     }
 
     private static string WithDefault(string? value, string fallback) =>
