@@ -2,6 +2,14 @@
 
 ## Current Activity
 
+### 2026-12-08 — rev2 pipeline run: implementation:complete on story #25 (PR #56 review round resolved → merge gate)
+
+- Trigger: delivery d1ea5aba (re-dispatch — the 4f2b9840 run died before resolving; live state on re-entry showed it HAD posted the 3-reviewer round on 2026-12-03: reviews 6170845545 (B secrets/packaging — R5 PASS), 6170866942 (A AC conformance — 4/4 ACs MET), 6170924520 (C adapter semantics) with **8 unresolved threads = the only merge blocker** (checks already green on 7a79f37; the 2026-11-21 wrap-up's "0 reviews" claim was stale). Resumed the clause from the RESOLUTION stage — did NOT re-dispatch reviewers; deviation noted on #25.
+- All 8 findings fixed in 4fef506 (`validation.ps1` ALL GREEN, AI suite 35/35): 2 MAJOR — streaming usage now captures `frame.StreamStartMessage?.Usage` (message_start's nested usage is the ONLY frame carrying input_tokens — SDK 5.10.0 maps it there, reflection-verified; message_delta's top-level usage is the cumulative OUTPUT count only, and its absent input count deserializes to 0 and must never clobber the seeded value) + ExtensionData max_tokens/temperature normalization for `JsonElement` values (SK's JSON settings path — `is int`/`is double` silently missed them → silent max_tokens=1024 with no temperature). 2 MINOR (test honesty: adapter surfaces `Attributes["endpoint"]`, endpoint test renamed+split honestly; streaming test pins InputTokens=17). 4 NIT (Uri.TryCreate + fail-fast naming the key on all 3 endpoint configs; empty turns rejected locally with zero requests; PONG smoke skips only when AI:Provider is entirely absent; fixed usage-key allowlist for the smoke log).
+- 8/8 threads replied inline (REST `pulls/56/comments/{id}/replies` with jq -Rs envelope from repo-local .swarm/scratch files) and resolved via GraphQL `resolveReviewThread`; disposition summary comment on PR #56; local gate green before push.
+- SK 1.20 gotcha: `AuthorRole` is a VALUE TYPE — `message.Role?.ToString()` is CS0023; interpolate the role directly.
+- Remaining in this run (outcome summary goes on #25): two-verifier merge gate on the final head, merge-commit (`gh pr merge --merge` — squash is ruleset-rejected), story #25 closes via `Closes #25`, then `implementation:ready` on epic #24's next open story (#27, Story 4.2 EmbedReviewsJob T-3.2).
+
 ### 2026-11-21 — rev2 pipeline run: implementation:ready on story #25 (Semantic Kernel Bootstrap implemented; PR #56 opened)
 
 - Trigger: delivery f38820cc. Implemented Story 4.1 (T-3.1, FIRST story of Epic 4 #24) on branch `mn/story-4-1-semantic-kernel-bootstrap` → **PR #56** (base development, milestone "Gate 2: Pipelines", board #95). Pipeline advanced: `implementation:complete` + `needs-review` applied to #25.
